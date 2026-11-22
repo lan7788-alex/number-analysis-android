@@ -36,6 +36,19 @@ if platform == "android":
         def onClick(self, dialog, which):
             if self.callback:
                 self.callback()
+
+    class _ViewClickListener(PythonJavaClass):
+        __javainterfaces__ = ["android/view/View$OnClickListener"]
+        __javacontext__ = "app"
+
+        def __init__(self, callback):
+            super().__init__()
+            self.callback = callback
+
+        @java_method("(Landroid/view/View;)V")
+        def onClick(self, view):
+            if self.callback:
+                self.callback()
 else:
     def run_on_ui_thread(func):
         return func
@@ -1555,13 +1568,24 @@ class NumberAnalysisRoot(BoxLayout):
         outer.add_widget(editor)
 
         row = BoxLayout(size_hint_y=None, height=dp(60), spacing=dp(8))
+        paste = Button(text="从剪贴板导入", font_size="15sp")
         ok = Button(text="确定", font_size="17sp")
         clear = Button(text="清空输入", font_size="16sp")
         cancel = Button(text="取消", font_size="16sp")
+        row.add_widget(paste)
         row.add_widget(ok)
         row.add_widget(clear)
         row.add_widget(cancel)
         outer.add_widget(row)
+
+        def paste_clipboard(*_):
+            clip = Clipboard.paste() or ""
+            if not clip.strip():
+                self._show_message("剪贴板为空", "请先复制三位组选号码，再点击导入。")
+                return
+            editor.text = (editor.text.rstrip() + "\n" + clip.strip()).strip() if editor.text.strip() else clip.strip()
+
+        paste.bind(on_release=paste_clipboard)
 
         pop = Popup(
             title=title,
@@ -1656,14 +1680,31 @@ class NumberAnalysisRoot(BoxLayout):
             # 不改原值，只释放引用。
             self._native_dialog_refs = None
 
+        def paste_native():
+            try:
+                clip = Clipboard.paste() or ""
+                if not clip.strip():
+                    self._show_message("剪贴板为空", "请先复制三位组选号码，再点击从剪贴板导入。")
+                    return
+                existing = str(editor.getText().toString())
+                value = (existing.rstrip() + "\n" + clip.strip()).strip() if existing.strip() else clip.strip()
+                editor.setText(JavaString(value))
+                editor.setSelection(editor.length())
+            except Exception as exc:
+                self._show_message("导入失败", f"读取剪贴板失败：{exc}")
+
         positive = _DialogClickListener(commit_native)
         negative = _DialogClickListener(cancel_native)
+        neutral = _ViewClickListener(paste_native)
 
         builder = AlertDialogBuilder(activity)
         builder.setTitle(JavaString(title))
         builder.setView(editor)
         builder.setPositiveButton(JavaString("确定"), positive)
         builder.setNegativeButton(JavaString("取消"), negative)
+        # 中性按钮先不绑定自动关闭监听，显示后再设置 View 点击监听，
+        # 这样导入剪贴板后输入窗口会保持打开，用户还能继续编辑并点“确定”。
+        builder.setNeutralButton(JavaString("从剪贴板导入"), None)
 
         dialog = builder.create()
 
@@ -1673,9 +1714,15 @@ class NumberAnalysisRoot(BoxLayout):
             "editor": editor,
             "positive": positive,
             "negative": negative,
+            "neutral": neutral,
         }
 
         dialog.show()
+        try:
+            dialog.getButton(-3).setOnClickListener(neutral)
+        except Exception:
+            pass
+        self._native_dialog_refs["neutral"] = neutral
 
         try:
             window = dialog.getWindow()
@@ -1928,7 +1975,7 @@ class NumberAnalysisRoot(BoxLayout):
             ),
             "组选拆成直选": (
                 1, True,
-                "输入三位组选号码（可多组），或选择TXT附件；例如123会展开为123、132、213、231、312、321",
+                "可直接粘贴多组三位组选号码（空格/换行分隔），也可手动输入或选择TXT附件",
                 "", ""
             ),
         }
@@ -1953,7 +2000,7 @@ class NumberAnalysisRoot(BoxLayout):
         elif mode == "百个/百十/十个频次统计":
             extra = " 输入一个3位母号，程序自动按百十、百个、十个生成三组；输出三组合并去重结果，以及全集中未入选的组合。"
         elif mode == "组选拆成直选":
-            extra = " 可在输入框录入三位组选号码，也可选择TXT附件；两种来源可以同时使用，全部排列后合并去重。重复数字只生成不同排列。"
+            extra = " 可手动输入，也可点击输入窗口中的‘从剪贴板导入’粘贴多组三位组选号码（空格、换行均可），还可选择TXT附件；输入与附件合并后去重，再展开所有不同直选排列。"
         elif input_count:
             extra = " 点击下面的大输入按钮设置条件。"
 
@@ -2992,9 +3039,8 @@ class NumberAnalysisRoot(BoxLayout):
         if ea or eb:
             self.result.text = f"A：{ea or '正常'}\nB：{eb or '正常'}"
             return
-        # A、B统一使用“口径1取号”的正常取号规则，避免A/B规则不一致。
-        A = set(run_koujing1_normal(pa["mother"], pa["size_pos"], pa["parity_pos"])["full"])
-        B = set(run_koujing1_normal(pb["mother"], pb["size_pos"], pb["parity_pos"])["full"])
+        A = set(run_koujing1(pa["mother"], pa["size_pos"], pa["parity_pos"])["full"])
+        B = set(run_koujing1(pb["mother"], pb["size_pos"], pb["parity_pos"])["full"])
         inter = sorted(A & B)
         ao = sorted(A - B)
         bo = sorted(B - A)
