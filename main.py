@@ -2853,8 +2853,10 @@ class NumberAnalysisRoot(BoxLayout):
         else:
             body = format_txt(values)
 
-        text = f"【{name}】\n{body}"
-        self._clipboard_copy(text)
+        # 复制当前结果时只复制实际数据，不附带结果标题。
+        # 标题中可能包含“10组”等数字，目标窗口按两位数字解析时，
+        # 会把标题里的“10”误识别成一组号码并规范化为“01”。
+        self._clipboard_copy(body)
 
     def copy_all_results(self, *_):
         if not self.current_exports:
@@ -3635,12 +3637,27 @@ class NumberAnalysisRoot(BoxLayout):
 
 
     def do_18(self):
-        """将三位组选号码展开为所有不同的直选排列，并合并去重。"""
-        groups = set(parse_numbers(self.input1.text or ""))
+        """将三位组选号码展开为所有不同的直选排列，并合并去重。
+
+        专用解析：兼容普通空格、多个空格、换行、Tab、逗号、中文标点，
+        也兼容剪贴板把号码连在一起（例如 012013014）的情况。
+        不改变其他功能共用的 parse_numbers 规则。
+        """
+        raw_text = self.input1.text or ""
+        # 全角数字转半角，避免从部分中文输入法/网页复制后无法识别。
+        trans = str.maketrans("０１２３４５６７８９", "0123456789")
+        normalized = raw_text.translate(trans)
+        groups = set()
+        for token in re.findall(r"\d+", normalized):
+            if len(token) == 3:
+                groups.add(token)
+            elif len(token) > 3 and len(token) % 3 == 0:
+                # 有些来源复制后会丢失数字之间的空格，按连续三位分组。
+                groups.update(token[i:i + 3] for i in range(0, len(token), 3))
 
         # 附件为可选输入；若同时填写文本与附件，两边号码合并后再去重。
         if self.file_single:
-            groups.update(self.read_file(self.file_single))
+            groups.update(parse_numbers("\n".join(self.read_file(self.file_single))))
 
         groups = sorted(groups)
         if not groups:
