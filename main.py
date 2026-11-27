@@ -10,6 +10,7 @@ from kivy.lang import Builder
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
+from kivy.uix.togglebutton import ToggleButton
 from kivy.uix.filechooser import FileChooserListView
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.label import Label
@@ -1681,13 +1682,37 @@ class NumberAnalysisRoot(BoxLayout):
             self._native_dialog_refs = None
 
         def paste_native():
+            """优先直接读取 Android 系统剪贴板，避免 Kivy Clipboard 在部分三星设备上取空。"""
             try:
-                clip = Clipboard.paste() or ""
-                if not clip.strip():
-                    self._show_message("剪贴板为空", "请先复制三位组选号码，再点击从剪贴板导入。")
+                clip_text = ""
+                try:
+                    ClipboardManager = autoclass("android.content.ClipboardManager")
+                    clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE)
+                    if clipboard is not None and clipboard.hasPrimaryClip():
+                        primary = clipboard.getPrimaryClip()
+                        if primary is not None and primary.getItemCount() > 0:
+                            item = primary.getItemAt(0)
+                            coerced = item.coerceToText(activity)
+                            if coerced is not None:
+                                clip_text = str(coerced.toString())
+                except Exception:
+                    clip_text = ""
+
+                # 兼容非标准剪贴板提供器；Android 原生接口取不到时再回退 Kivy。
+                if not clip_text.strip():
+                    try:
+                        clip_text = str(Clipboard.paste() or "")
+                    except Exception:
+                        clip_text = ""
+
+                clip_text = clip_text.replace("\r\n", "\n").replace("\r", "\n")
+                clip_text = clip_text.translate(str.maketrans("０１２３４５６７８９", "0123456789"))
+                if not clip_text.strip():
+                    self._show_message("剪贴板为空", "没有读取到剪贴板文字。请先复制三位组选号码，再点击导入。")
                     return
+
                 existing = str(editor.getText().toString())
-                value = (existing.rstrip() + "\n" + clip.strip()).strip() if existing.strip() else clip.strip()
+                value = (existing.rstrip() + "\n" + clip_text.strip()).strip() if existing.strip() else clip_text.strip()
                 editor.setText(JavaString(value))
                 editor.setSelection(editor.length())
             except Exception as exc:
@@ -2301,10 +2326,53 @@ class NumberAnalysisRoot(BoxLayout):
 
 
     def _open_android_file_picker(self):
+        """优先使用应用内 Download 列表（最新修改在上）；权限不足时回退系统选择器。"""
+        download_dir = "/storage/emulated/0/Download"
+        try:
+            from jnius import autoclass
+            Environment = autoclass("android.os.Environment")
+            download_dir = str(
+                Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS
+                ).getAbsolutePath()
+            )
+        except Exception:
+            pass
+
+        try:
+            entries = []
+            with os.scandir(download_dir) as iterator:
+                for entry in iterator:
+                    if not entry.is_file(follow_symlinks=True):
+                        continue
+                    if not entry.name.lower().endswith(".txt"):
+                        continue
+                    try:
+                        modified = entry.stat(follow_symlinks=True).st_mtime
+                    except Exception:
+                        modified = 0
+                    entries.append({
+                        "name": entry.name,
+                        "modified": modified,
+                        "path": entry.path,
+                    })
+
+            # 由应用自己排序，确保有目录读取权限时每次都是最新修改的 TXT 在最上方。
+            entries.sort(key=lambda item: item["modified"], reverse=True)
+            self._show_android_download_picker(entries, download_dir)
+            return
+        except Exception:
+            # Android 11+ 的分区存储可能不允许应用直接列出 Download。
+            # 此时改用 ACTION_OPEN_DOCUMENT，并提示系统文件选择器从 Download 打开。
+            self._request_android_system_picker()
+
+    def _request_android_system_picker(self):
+        """系统文件选择器回退方案；初始位置尽量定位到 Download。"""
         from jnius import autoclass
         from android import activity as android_activity
 
         Intent = autoclass("android.content.Intent")
+        DocumentsContract = autoclass("android.provider.DocumentsContract")
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
 
         if not getattr(self, "_android_picker_bound", False):
@@ -2316,16 +2384,102 @@ class NumberAnalysisRoot(BoxLayout):
         intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
         intent.addCategory(Intent.CATEGORY_OPENABLE)
         intent.setType("text/plain")
-
-        # B/C/D 和合并去重允许系统多选；
-        # A、B、单附件模式只取一个，角色最清楚。
-        allow_multiple = self._picker_target in {"others", "append"}
-        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allow_multiple)
+        intent.putExtra(
+            Intent.EXTRA_ALLOW_MULTIPLE,
+            self._picker_target in {"others", "append"}
+        )
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+        # EXTRA_INITIAL_URI 只能提示系统选择器初始打开位置，排序仍由系统文件提供器决定。
+        try:
+            initial_uri = DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:Download"
+            )
+            intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initial_uri)
+        except Exception:
+            pass
 
         PythonActivity.mActivity.startActivityForResult(intent, 9047)
 
-    @mainthread
+    def _show_android_download_picker(self, files, download_dir):
+        """显示应用自己的 TXT 列表，严格按修改时间从新到旧。"""
+        allow_multiple = self._picker_target in {"others", "append"}
+        box = BoxLayout(orientation="vertical", spacing=dp(6), padding=dp(8))
+        box.add_widget(Label(
+            text="下载目录 · 按修改时间从新到旧",
+            size_hint_y=None,
+            height=dp(34),
+            font_size="14sp"
+        ))
+
+        scroll = ScrollView()
+        rows = GridLayout(cols=1, spacing=dp(4), size_hint_y=None)
+        rows.bind(minimum_height=rows.setter("height"))
+        toggles = []
+
+        if not files:
+            rows.add_widget(Label(
+                text="下载目录中没有 TXT 文件。",
+                size_hint_y=None,
+                height=dp(60)
+            ))
+        else:
+            import time
+            for item in files:
+                stamp = item["modified"]
+                # os.stat 返回秒；系统 DocumentsProvider 返回毫秒，这里统一使用秒。
+                when = (
+                    time.strftime("%Y-%m-%d %H:%M", time.localtime(stamp))
+                    if stamp > 0 else "修改时间未知"
+                )
+                toggle = ToggleButton(
+                    text=f'{item["name"]}    {when}',
+                    size_hint_y=None,
+                    height=dp(50),
+                    font_size="14sp",
+                    halign="left",
+                    group=None if allow_multiple else "android_txt_single_select"
+                )
+                rows.add_widget(toggle)
+                toggles.append((toggle, item["path"]))
+
+        scroll.add_widget(rows)
+        box.add_widget(scroll)
+
+        actions = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(5))
+        confirm = Button(text="确定")
+        refresh = Button(text="刷新")
+        system_picker = Button(text="系统选择器")
+        cancel = Button(text="取消")
+        for button in (confirm, refresh, system_picker, cancel):
+            actions.add_widget(button)
+        box.add_widget(actions)
+
+        pop = Popup(
+            title="选择TXT附件（下载目录）",
+            content=box,
+            size_hint=(0.96, 0.92)
+        )
+
+        def choose(*_args):
+            chosen = [path for toggle, path in toggles if toggle.state == "down"]
+            if not chosen:
+                self._show_message("选择附件", "请先点选至少一个TXT文件。")
+                return
+            pop.dismiss()
+            self._assign_selected_paths(self._picker_target, chosen)
+            details = [
+                f"{os.path.basename(path)}：{len(self.read_file(path))}注"
+                for path in chosen
+            ]
+            self._show_message("附件已选择", "本次选择：\n" + "\n".join(details))
+
+        confirm.bind(on_release=choose)
+        refresh.bind(on_release=lambda *_: (pop.dismiss(), self._open_android_file_picker()))
+        system_picker.bind(on_release=lambda *_: (pop.dismiss(), self._request_android_system_picker()))
+        cancel.bind(on_release=lambda *_: pop.dismiss())
+        pop.open()
 
     @mainthread
     def _on_android_activity_result(self, request_code, result_code, data):
@@ -2334,14 +2488,12 @@ class NumberAnalysisRoot(BoxLayout):
 
         try:
             from jnius import autoclass
-
             Activity = autoclass("android.app.Activity")
             if result_code != Activity.RESULT_OK or data is None:
                 return
 
             uris = []
             clip = data.getClipData()
-
             if clip is not None:
                 for i in range(clip.getItemCount()):
                     uri = clip.getItemAt(i).getUri()
@@ -2353,114 +2505,106 @@ class NumberAnalysisRoot(BoxLayout):
                     uris.append(uri)
 
             if not uris:
-                self._show_message(
-                    "附件选择",
-                    "没有读取到任何TXT附件。"
-                )
+                self._show_message("附件选择", "没有读取到任何TXT附件。")
                 return
-
-            target = self._picker_target
-            imported = []
-            errors = []
-            skipped = 0
-
-            # A/B/单附件：只使用第一个能正常读取的TXT
-            if target in {"A", "B", "single"}:
-                for i, uri in enumerate(uris, start=1):
-                    try:
-                        path = self._copy_android_uri_to_local(uri, i)
-                        imported = [path]
-                        break
-                    except Exception as e:
-                        errors.append(f"第{i}个附件：{e}")
-
-                if imported:
-                    path = imported[0]
-                    if target == "A":
-                        self.file_A = path
-                        role_name = "A"
-                    elif target == "B":
-                        self.file_B = path
-                        role_name = "B"
-                    else:
-                        self.file_single = path
-                        role_name = "当前"
-
-                    self._sync_loaded_files()
-                    self._refresh_loaded_files_label()
-
-                    nums = self.read_file(path)
-                    self._show_message(
-                        "附件已读取",
-                        f"{role_name}附件：{os.path.basename(path)}\n"
-                        f"识别到 {len(nums)} 注。"
-                    )
-                else:
-                    self._show_message(
-                        "附件读取失败",
-                        "没有任何附件能够读取。\n"
-                        + "\n".join(errors)
-                    )
-                return
-
-            # B/C/D 或合并去重：允许一次或多次追加。
-            for i, uri in enumerate(uris, start=1):
-                uri_key = str(uri)
-
-                if uri_key in self._append_uri_keys:
-                    skipped += 1
-                    continue
-
-                try:
-                    path = self._copy_android_uri_to_local(
-                        uri,
-                        len(self.file_others) + len(imported) + 1
-                    )
-                    imported.append((uri_key, path))
-                except Exception as e:
-                    errors.append(f"第{i}个附件：{e}")
-
-            for uri_key, path in imported:
-                self.file_others.append(path)
-                self._append_uri_keys.add(uri_key)
-
-            self._sync_loaded_files()
-            self._refresh_loaded_files_label()
-
-            details = []
-            for _uri_key, path in imported:
-                details.append(
-                    f"{os.path.basename(path)}："
-                    f"{len(self.read_file(path))}注"
-                )
-
-            msg = ""
-            if target == "others":
-                roles = []
-                for idx, path in enumerate(self.file_others, start=1):
-                    role = chr(65 + idx)   # 1->B, 2->C, 3->D
-                    roles.append(f"{role}={os.path.basename(path)}")
-                msg = "当前角色：\n"
-                msg += (
-                    f"A={os.path.basename(self.file_A)}\n"
-                    if self.file_A else
-                    "A=未选择\n"
-                )
-                msg += "\n".join(roles) if roles else "B/C/D尚未选择"
-            else:
-                msg = f"当前已添加 {len(self.file_others)} 个附件。"
-
-            if details:
-                msg += "\n\n本次新增：\n" + "\n".join(details)
-            if skipped:
-                msg += f"\n\n已忽略重复附件 {skipped} 个。"
-            if errors:
-                msg += "\n\n未能读取：\n" + "\n".join(errors)
-
-            self._show_message("附件已读取", msg)
+            self._process_android_selected_uris(uris)
 
         except Exception as e:
             self._show_message("附件读取失败", str(e))
+
+    def _process_android_selected_uris(self, uris):
+        """处理系统文件选择器返回的 content:// 附件。"""
+        target = self._picker_target
+        imported = []
+        errors = []
+        skipped = 0
+
+        # A/B/单附件：只使用第一个能正常读取的TXT。
+        if target in {"A", "B", "single"}:
+            for i, uri in enumerate(uris, start=1):
+                try:
+                    path = self._copy_android_uri_to_local(uri, i)
+                    imported = [path]
+                    break
+                except Exception as e:
+                    errors.append(f"第{i}个附件：{e}")
+
+            if imported:
+                path = imported[0]
+                if target == "A":
+                    self.file_A = path
+                    role_name = "A"
+                elif target == "B":
+                    self.file_B = path
+                    role_name = "B"
+                else:
+                    self.file_single = path
+                    role_name = "当前"
+
+                self._sync_loaded_files()
+                self._refresh_loaded_files_label()
+                nums = self.read_file(path)
+                self._show_message(
+                    "附件已读取",
+                    f"{role_name}附件：{os.path.basename(path)}\n"
+                    f"识别到 {len(nums)} 注。"
+                )
+            else:
+                self._show_message(
+                    "附件读取失败",
+                    "没有任何附件能够读取。\n" + "\n".join(errors)
+                )
+            return
+
+        # B/C/D 或合并去重：允许一次或多次追加，并过滤重复 URI。
+        for i, uri in enumerate(uris, start=1):
+            uri_key = str(uri)
+            if uri_key in self._append_uri_keys:
+                skipped += 1
+                continue
+            try:
+                path = self._copy_android_uri_to_local(
+                    uri,
+                    len(self.file_others) + len(imported) + 1
+                )
+                imported.append((uri_key, path))
+            except Exception as e:
+                errors.append(f"第{i}个附件：{e}")
+
+        for uri_key, path in imported:
+            self.file_others.append(path)
+            self._append_uri_keys.add(uri_key)
+
+        self._sync_loaded_files()
+        self._refresh_loaded_files_label()
+
+        details = [
+            f"{os.path.basename(path)}：{len(self.read_file(path))}注"
+            for _uri_key, path in imported
+        ]
+
+        if target == "others":
+            roles = []
+            for idx, path in enumerate(self.file_others, start=1):
+                role = chr(65 + idx)  # 1->B, 2->C, 3->D
+                roles.append(f"{role}={os.path.basename(path)}")
+            msg = "当前角色：\n"
+            msg += (
+                f"A={os.path.basename(self.file_A)}\n"
+                if self.file_A else "A=未选择\n"
+            )
+            msg += "\n".join(roles) if roles else "B/C/D尚未选择"
+        else:
+            msg = f"当前已添加 {len(self.file_others)} 个附件。"
+
+        if details:
+            msg += "\n\n本次新增：\n" + "\n".join(details)
+        if skipped:
+            msg += f"\n\n已忽略重复附件 {skipped} 个。"
+        if errors:
+            msg += "\n\n未能读取：\n" + "\n".join(errors)
+
+        self._show_message("附件已读取", msg)
 
     def _android_uri_display_name(self, resolver, uri, fallback):
         try:
