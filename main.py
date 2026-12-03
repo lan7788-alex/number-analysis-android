@@ -10,7 +10,7 @@ from kivy.lang import Builder
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
-from kivy.uix.togglebutton import ToggleButton
+from kivy.uix.checkbox import CheckBox
 from kivy.uix.filechooser import FileChooserListView
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.label import Label
@@ -152,6 +152,7 @@ MODES = [
     "百十个定位取号",
     "百个/百十/十个频次统计",
     "组选拆成直选",
+    "三位组合五条件分析",
 ]
 
 
@@ -478,6 +479,7 @@ class NumberAnalysisRoot(BoxLayout):
         self.file_others = []
         self._append_uri_keys = set()
         self._picker_target = "single"
+        self._android_tree_uri = None
         self.current_exports = {}
         self.current_view_name = None
         self._native_dialog_refs = None
@@ -760,6 +762,7 @@ class NumberAnalysisRoot(BoxLayout):
             "百十个定位取号": ["百十个定位条件"],
             "百个/百十/十个频次统计": ["三位母号"],
             "组选拆成直选": ["三位组选号码"],
+            "三位组合五条件分析": ["三位组合"],
         }
         vals = titles.get(mode, [])
         vals = vals + [f"输入{i+1}" for i in range(len(vals), 3)]
@@ -845,7 +848,7 @@ class NumberAnalysisRoot(BoxLayout):
             self._open_shape_button_editor(index, "both")
             return
 
-        if mode == "百个/百十/十个频次统计" and index == 0:
+        if mode in {"百个/百十/十个频次统计", "三位组合五条件分析"} and index == 0:
             self._open_mother_number_button_editor(index)
             return
 
@@ -1090,14 +1093,17 @@ class NumberAnalysisRoot(BoxLayout):
         popup.open()
 
     def _open_mother_number_button_editor(self, index):
-        """输入3位母号；程序随后自动分析百十、百个、十个三个位置对。"""
+        """输入3位号码；根据当前功能自动分析相应的取位规则。"""
         target = self._input_widgets[index]
-        popup, body = self._popup_shell("三位母号")
+        mode = self.mode.text
+        is_five_rule = mode == "三位组合五条件分析"
+        popup_title = "三位组合" if is_five_rule else "三位母号"
+        popup, body = self._popup_shell(popup_title)
         old_value = (target.text or "").strip()
         state = {"mother": old_value if re.fullmatch(r"[0-9]{3}", old_value) else ""}
 
-        preview = self._add_label(body, "", height=72, font_size="16sp")
-        self._add_label(body, "点数字组成3位母号（例如999）", height=40)
+        preview = self._add_label(body, "", height=82, font_size="16sp")
+        self._add_label(body, "点数字组成3位号码（例如525）" if is_five_rule else "点数字组成3位母号（例如999）", height=40)
 
         digit_specs = []
         for digit in "1234567890":
@@ -1112,19 +1118,24 @@ class NumberAnalysisRoot(BoxLayout):
 
         self._add_button_grid(body, [
             ("退一位", lambda *_: (state.__setitem__("mother", state["mother"][:-1]), refresh())),
-            ("清空母号", lambda *_: (state.__setitem__("mother", ""), refresh())),
+            ("清空组合" if is_five_rule else "清空母号",
+             lambda *_: (state.__setitem__("mother", ""), refresh())),
         ], cols=2, height=50)
 
         def refresh():
-            preview.text = (
-                f"当前母号：{state['mother'] or '未输入'}\n"
-                "自动分析位置：百个、百十、十个"
-            )
+            if is_five_rule:
+                detail = "自动分析：百十、百个、十个、大小十个奇偶百十、大小百十奇偶十个"
+                label = "当前三位组合"
+            else:
+                detail = "自动分析位置：百个、百十、十个"
+                label = "当前母号"
+            preview.text = f"{label}：{state['mother'] or '未输入'}\n{detail}"
 
         def commit(*_):
             mother = state["mother"]
             if len(mother) != 3:
-                self._show_message("条件未完成", "请输入完整的3位母号。")
+                prompt = "请输入完整的3位组合。" if is_five_rule else "请输入完整的3位母号。"
+                self._show_message("条件未完成", prompt)
                 return
             target.text = mother
             self._update_input_buttons()
@@ -1615,9 +1626,8 @@ class NumberAnalysisRoot(BoxLayout):
         pop.open()
         Clock.schedule_once(lambda _dt: setattr(editor, "focus", True), 0.18)
 
-    @mainthread
     def _apply_native_input_value(self, index, value):
-        """从 Android UI 线程安全地把输入值写回 Kivy 数据容器。"""
+        """在 Kivy 主线程中把 Android 原生输入值写回数据容器。"""
         try:
             self._input_widgets[index].text = value
             self._update_input_buttons()
@@ -1670,12 +1680,22 @@ class NumberAnalysisRoot(BoxLayout):
         except Exception:
             pass
 
-        def commit_native():
+        def commit_native(_view=None):
+            """用原生 View 点击回调提交，避免 DialogInterface 回调在部分设备上漏触发。"""
             try:
                 value = str(editor.getText().toString())
-            except Exception:
-                value = ""
-            self._apply_native_input_value(index, value)
+                # 显式排到 Kivy 主线程：部分 Android 设备上原生按钮回调与
+                # Kivy 的 @mainthread 调度叠加会造成写回未执行、预览不刷新。
+                Clock.schedule_once(
+                    lambda _dt, i=index, v=value: self._apply_native_input_value(i, v),
+                    0
+                )
+                dialog.dismiss()
+            except Exception as exc:
+                try:
+                    self._show_message("保存输入失败", f"无法保存输入内容：{exc}")
+                except Exception:
+                    pass
 
         def cancel_native():
             # 不改原值，只释放引用。
@@ -1718,14 +1738,18 @@ class NumberAnalysisRoot(BoxLayout):
             except Exception as exc:
                 self._show_message("导入失败", f"读取剪贴板失败：{exc}")
 
-        positive = _DialogClickListener(commit_native)
+        # “确定”也采用 View.OnClickListener：比 AlertDialog 自带的
+        # DialogInterface.OnClickListener 在部分 Android/PyJNIus 组合上更可靠。
         negative = _DialogClickListener(cancel_native)
+        positive = _ViewClickListener(commit_native)
         neutral = _ViewClickListener(paste_native)
 
         builder = AlertDialogBuilder(activity)
         builder.setTitle(JavaString(title))
         builder.setView(editor)
-        builder.setPositiveButton(JavaString("确定"), positive)
+        # 先不绑定系统自动关闭回调，show() 后再绑定原生 View 点击监听，
+        # 确保读取 EditText 内容、写回 Kivy 数据容器和关闭窗口按顺序执行。
+        builder.setPositiveButton(JavaString("确定"), None)
         builder.setNegativeButton(JavaString("取消"), negative)
         # 中性按钮先不绑定自动关闭监听，显示后再设置 View 点击监听，
         # 这样导入剪贴板后输入窗口会保持打开，用户还能继续编辑并点“确定”。
@@ -1743,11 +1767,23 @@ class NumberAnalysisRoot(BoxLayout):
         }
 
         dialog.show()
+        # 确定按钮必须在 show() 后取得 Android 实际 Button 再绑定监听。
+        try:
+            dialog.getButton(-1).setOnClickListener(positive)
+        except Exception as exc:
+            self._native_dialog_refs = None
+            self._show_message("输入窗口异常", f"无法绑定确定按钮：{exc}")
+            try:
+                dialog.dismiss()
+            except Exception:
+                pass
+            return
         try:
             dialog.getButton(-3).setOnClickListener(neutral)
         except Exception:
             pass
         self._native_dialog_refs["neutral"] = neutral
+        self._native_dialog_refs["positive"] = positive
 
         try:
             window = dialog.getWindow()
@@ -2003,6 +2039,11 @@ class NumberAnalysisRoot(BoxLayout):
                 "可直接粘贴多组三位组选号码（空格/换行分隔），也可手动输入或选择TXT附件",
                 "", ""
             ),
+            "三位组合五条件分析": (
+                1, False,
+                "输入一个3位组合，例如：525；自动生成5种指定取位规则的组合",
+                "", ""
+            ),
         }
 
         input_count, need_file, h1, h2, h3 = config[mode]
@@ -2026,6 +2067,8 @@ class NumberAnalysisRoot(BoxLayout):
             extra = " 输入一个3位母号，程序自动按百十、百个、十个生成三组；输出三组合并去重结果，以及全集中未入选的组合。"
         elif mode == "组选拆成直选":
             extra = " 可手动输入，也可点击输入窗口中的‘从剪贴板导入’粘贴多组三位组选号码（空格、换行均可），还可选择TXT附件；输入与附件合并后去重，再展开所有不同直选排列。"
+        elif mode == "三位组合五条件分析":
+            extra = " 输入一个三位组合，一次自动分析百十、百个、十个、大小十个奇偶百十、大小百十奇偶十个5种规则；沿用‘口径1取号’规则，集中显示二同、三同、三不同组合。"
         elif input_count:
             extra = " 点击下面的大输入按钮设置条件。"
 
@@ -2205,10 +2248,20 @@ class NumberAnalysisRoot(BoxLayout):
         self._open_desktop_file_picker(target)
 
     def _open_desktop_file_picker(self, target):
+        def sort_by_modified_desc(files, _file_system):
+            # Kivy 传入的 files 已是完整路径；第二个参数是文件系统对象。
+            def modified_time(full_path):
+                try:
+                    return os.path.getmtime(full_path)
+                except OSError:
+                    return 0
+            return sorted(files, key=modified_time, reverse=True)
+
         chooser = FileChooserListView(
             path=os.path.expanduser("~"),
             filters=["*.txt"],
-            multiselect=target in {"others", "append"}
+            multiselect=target in {"others", "append"},
+            sort_func=sort_by_modified_desc
         )
 
         box = BoxLayout(orientation="vertical")
@@ -2325,210 +2378,205 @@ class NumberAnalysisRoot(BoxLayout):
         return f"当前已选择 {n} 个附件，至少还需要 {limit - n} 个。"
 
 
-    def _open_android_file_picker(self):
-        """优先使用应用内 Download 列表（最新修改在上）；权限不足时回退系统选择器。"""
-        download_dir = "/storage/emulated/0/Download"
+    def _android_tree_uri_file(self):
+        return os.path.join(App.get_running_app().user_data_dir, "attachment_tree_uri.txt")
+
+    def _get_saved_android_tree_uri(self):
+        """读取已授权目录；权限由 Android 的 persistable URI permission 保留。"""
+        if self._android_tree_uri is not None:
+            return self._android_tree_uri
+        path = self._android_tree_uri_file()
+        if not os.path.exists(path):
+            return None
         try:
             from jnius import autoclass
-            Environment = autoclass("android.os.Environment")
-            download_dir = str(
-                Environment.getExternalStoragePublicDirectory(
-                    Environment.DIRECTORY_DOWNLOADS
-                ).getAbsolutePath()
-            )
+            Uri = autoclass("android.net.Uri")
+            raw = open(path, "r", encoding="utf-8").read().strip()
+            if raw:
+                self._android_tree_uri = Uri.parse(raw)
         except Exception:
-            pass
+            self._android_tree_uri = None
+        return self._android_tree_uri
 
-        try:
-            entries = []
-            with os.scandir(download_dir) as iterator:
-                for entry in iterator:
-                    if not entry.is_file(follow_symlinks=True):
-                        continue
-                    if not entry.name.lower().endswith(".txt"):
-                        continue
-                    try:
-                        modified = entry.stat(follow_symlinks=True).st_mtime
-                    except Exception:
-                        modified = 0
-                    entries.append({
-                        "name": entry.name,
-                        "modified": modified,
-                        "path": entry.path,
-                    })
-
-            # 由应用自己排序，确保有目录读取权限时每次都是最新修改的 TXT 在最上方。
-            entries.sort(key=lambda item: item["modified"], reverse=True)
-            self._show_android_download_picker(entries, download_dir)
-            return
-        except Exception:
-            # Android 11+ 的分区存储可能不允许应用直接列出 Download。
-            # 此时改用 ACTION_OPEN_DOCUMENT，并提示系统文件选择器从 Download 打开。
-            self._request_android_system_picker()
-
-    def _request_android_system_picker(self):
-        """系统文件选择器回退方案；初始位置尽量定位到 Download。"""
+    def _launch_android_tree_picker(self):
+        """首次选择或更换附件目录；Android新版本请选Download内实际存放TXT的子文件夹。"""
         from jnius import autoclass
         from android import activity as android_activity
 
         Intent = autoclass("android.content.Intent")
-        DocumentsContract = autoclass("android.provider.DocumentsContract")
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Uri = autoclass("android.net.Uri")
+        DocumentsContract = autoclass("android.provider.DocumentsContract")
 
         if not getattr(self, "_android_picker_bound", False):
-            android_activity.bind(
-                on_activity_result=self._on_android_activity_result
-            )
+            android_activity.bind(on_activity_result=self._on_android_activity_result)
             self._android_picker_bound = True
 
-        intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
-        intent.addCategory(Intent.CATEGORY_OPENABLE)
-        intent.setType("text/plain")
-        intent.putExtra(
-            Intent.EXTRA_ALLOW_MULTIPLE,
-            self._picker_target in {"others", "append"}
-        )
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-
-        # EXTRA_INITIAL_URI 只能提示系统选择器初始打开位置，排序仍由系统文件提供器决定。
+        intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+        flags = (Intent.FLAG_GRANT_READ_URI_PERMISSION
+                 | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                 | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+        intent.addFlags(flags)
+        # Android 8+ 尽量从 Download 打开；不同文件管理器可能忽略此提示。
         try:
-            initial_uri = DocumentsContract.buildDocumentUri(
-                "com.android.externalstorage.documents",
-                "primary:Download"
-            )
-            intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initial_uri)
+            if autoclass("android.os.Build$VERSION").SDK_INT >= 26:
+                initial = Uri.parse(
+                    "content://com.android.externalstorage.documents/document/primary%3ADownload"
+                )
+                intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initial)
         except Exception:
             pass
+        PythonActivity.mActivity.startActivityForResult(intent, 9048)
 
-        PythonActivity.mActivity.startActivityForResult(intent, 9047)
+    def _open_android_file_picker(self):
+        """应用内附件列表：每次查询都按修改时间从新到旧排序。"""
+        tree_uri = self._get_saved_android_tree_uri()
+        if tree_uri is None:
+            self._launch_android_tree_picker()
+            return
+        self._show_android_tree_file_list(tree_uri)
 
-    def _show_android_download_picker(self, files, download_dir):
-        """显示应用自己的 TXT 列表，严格按修改时间从新到旧。"""
-        allow_multiple = self._picker_target in {"others", "append"}
-        box = BoxLayout(orientation="vertical", spacing=dp(6), padding=dp(8))
-        box.add_widget(Label(
-            text="下载目录 · 按修改时间从新到旧",
-            size_hint_y=None,
-            height=dp(34),
-            font_size="14sp"
-        ))
+    def _query_android_tree_txt_files(self, tree_uri):
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        DocumentsContract = autoclass("android.provider.DocumentsContract")
+        resolver = PythonActivity.mActivity.getContentResolver()
+        root_id = DocumentsContract.getTreeDocumentId(tree_uri)
+        children_uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree_uri, root_id)
+        cursor = resolver.query(children_uri, None, None, None, None)
+        if cursor is None:
+            raise RuntimeError("无法读取所选文件夹。请重新授权存放TXT附件的文件夹。")
 
-        scroll = ScrollView()
-        rows = GridLayout(cols=1, spacing=dp(4), size_hint_y=None)
-        rows.bind(minimum_height=rows.setter("height"))
-        toggles = []
+        records = []
+        try:
+            name_idx = cursor.getColumnIndex("_display_name")
+            id_idx = cursor.getColumnIndex("document_id")
+            mime_idx = cursor.getColumnIndex("mime_type")
+            modified_idx = cursor.getColumnIndex("last_modified")
+            while cursor.moveToNext():
+                name = str(cursor.getString(name_idx)) if name_idx >= 0 else ""
+                if not name.lower().endswith(".txt"):
+                    continue
+                doc_id = str(cursor.getString(id_idx)) if id_idx >= 0 else ""
+                if not doc_id:
+                    continue
+                modified = int(cursor.getLong(modified_idx)) if modified_idx >= 0 else 0
+                mime = str(cursor.getString(mime_idx)) if mime_idx >= 0 and not cursor.isNull(mime_idx) else ""
+                doc_uri = DocumentsContract.buildDocumentUriUsingTree(tree_uri, doc_id)
+                records.append({"name": name, "modified": modified, "mime": mime, "uri": doc_uri})
+        finally:
+            cursor.close()
+        records.sort(key=lambda x: x["modified"], reverse=True)
+        return records
 
-        if not files:
-            rows.add_widget(Label(
-                text="下载目录中没有 TXT 文件。",
-                size_hint_y=None,
-                height=dp(60)
-            ))
-        else:
-            import time
-            for item in files:
-                stamp = item["modified"]
-                # os.stat 返回秒；系统 DocumentsProvider 返回毫秒，这里统一使用秒。
-                when = (
-                    time.strftime("%Y-%m-%d %H:%M", time.localtime(stamp))
-                    if stamp > 0 else "修改时间未知"
-                )
-                toggle = ToggleButton(
-                    text=f'{item["name"]}    {when}',
-                    size_hint_y=None,
-                    height=dp(50),
-                    font_size="14sp",
-                    halign="left",
-                    group=None if allow_multiple else "android_txt_single_select"
-                )
-                rows.add_widget(toggle)
-                toggles.append((toggle, item["path"]))
-
-        scroll.add_widget(rows)
-        box.add_widget(scroll)
-
-        actions = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(5))
-        confirm = Button(text="确定")
-        refresh = Button(text="刷新")
-        system_picker = Button(text="系统选择器")
-        cancel = Button(text="取消")
-        for button in (confirm, refresh, system_picker, cancel):
-            actions.add_widget(button)
-        box.add_widget(actions)
-
-        pop = Popup(
-            title="选择TXT附件（下载目录）",
-            content=box,
-            size_hint=(0.96, 0.92)
-        )
-
-        def choose(*_args):
-            chosen = [path for toggle, path in toggles if toggle.state == "down"]
-            if not chosen:
-                self._show_message("选择附件", "请先点选至少一个TXT文件。")
-                return
-            pop.dismiss()
-            self._assign_selected_paths(self._picker_target, chosen)
-            details = [
-                f"{os.path.basename(path)}：{len(self.read_file(path))}注"
-                for path in chosen
-            ]
-            self._show_message("附件已选择", "本次选择：\n" + "\n".join(details))
-
-        confirm.bind(on_release=choose)
-        refresh.bind(on_release=lambda *_: (pop.dismiss(), self._open_android_file_picker()))
-        system_picker.bind(on_release=lambda *_: (pop.dismiss(), self._request_android_system_picker()))
-        cancel.bind(on_release=lambda *_: pop.dismiss())
-        pop.open()
-
-    @mainthread
-    def _on_android_activity_result(self, request_code, result_code, data):
-        if request_code != 9047:
+    def _show_android_tree_file_list(self, tree_uri):
+        from datetime import datetime
+        try:
+            records = self._query_android_tree_txt_files(tree_uri)
+        except Exception as exc:
+            self._android_tree_uri = None
+            try:
+                os.remove(self._android_tree_uri_file())
+            except Exception:
+                pass
+            self._show_message("附件目录不可用", f"授权可能已失效：{exc}\n请重新选择存放TXT附件的文件夹。Android新版本不能直接授权整个Download根目录，请选择其中的子文件夹。")
+            self._launch_android_tree_picker()
             return
 
-        try:
-            from jnius import autoclass
-            Activity = autoclass("android.app.Activity")
-            if result_code != Activity.RESULT_OK or data is None:
+        if not records:
+            box = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(10))
+            box.add_widget(Label(
+                text="当前文件夹没有找到TXT文件。\n请重新选择实际存放附件的文件夹（Android新版本需选择Download内的子文件夹）。",
+                halign="left", valign="middle"
+            ))
+            change = Button(text="重新选择文件夹", size_hint_y=None, height=dp(48))
+            close = Button(text="取消", size_hint_y=None, height=dp(48))
+            box.add_widget(change)
+            box.add_widget(close)
+            empty_pop = Popup(title="没有TXT附件", content=box, size_hint=(0.9, 0.35), auto_dismiss=False)
+            change.bind(on_release=lambda *_: (empty_pop.dismiss(), self._launch_android_tree_picker()))
+            close.bind(on_release=lambda *_: empty_pop.dismiss())
+            empty_pop.open()
+            return
+
+        multi = self._picker_target in {"others", "append"}
+        outer = BoxLayout(orientation="vertical", spacing=dp(5), padding=dp(6))
+        info = Label(
+            text="附件按修改日期从新到旧排列（最新在最上面）\n" + ("可多选附件" if multi else "请选择1个附件"),
+            size_hint_y=None, height=dp(48), font_size="13sp", halign="left", valign="middle"
+        )
+        info.bind(size=lambda inst, val: setattr(inst, "text_size", (val[0], None)))
+        outer.add_widget(info)
+
+        scroll = ScrollView(do_scroll_x=False)
+        listing = GridLayout(cols=1, spacing=dp(2), size_hint_y=None)
+        listing.bind(minimum_height=listing.setter("height"))
+        checks = []
+        for idx, record in enumerate(records):
+            row = BoxLayout(size_hint_y=None, height=dp(54), spacing=dp(6))
+            check = CheckBox(size_hint_x=None, width=dp(44))
+            checks.append(check)
+            def checkbox_changed(widget, active, this_idx=idx):
+                if active and not multi:
+                    for other_idx, other in enumerate(checks):
+                        if other_idx != this_idx and other.active:
+                            other.active = False
+            check.bind(active=checkbox_changed)
+            row.add_widget(check)
+
+            try:
+                date_text = datetime.fromtimestamp(record["modified"] / 1000).strftime("%Y-%m-%d %H:%M") if record["modified"] else "修改时间未知"
+            except Exception:
+                date_text = "修改时间未知"
+            detail = Label(
+                text=f"{record['name']}\n{date_text}",
+                halign="left", valign="middle", font_size="13sp"
+            )
+            detail.bind(size=lambda inst, val: setattr(inst, "text_size", (val[0], val[1])))
+            row.add_widget(detail)
+            listing.add_widget(row)
+        scroll.add_widget(listing)
+        outer.add_widget(scroll)
+
+        buttons = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(6))
+        choose_btn = Button(text="确定")
+        change_btn = Button(text="更换目录")
+        cancel_btn = Button(text="取消")
+        buttons.add_widget(choose_btn)
+        buttons.add_widget(change_btn)
+        buttons.add_widget(cancel_btn)
+        outer.add_widget(buttons)
+        pop = Popup(title="选择TXT附件（修改日期排序）", content=outer, size_hint=(0.97, 0.92), auto_dismiss=False)
+
+        def choose_files(*_):
+            selected = [records[i]["uri"] for i, c in enumerate(checks) if c.active]
+            if not selected:
+                self._show_message("尚未选择", "请先勾选要添加的TXT附件。")
                 return
+            pop.dismiss()
+            self._import_android_tree_uris(selected, self._picker_target)
 
-            uris = []
-            clip = data.getClipData()
-            if clip is not None:
-                for i in range(clip.getItemCount()):
-                    uri = clip.getItemAt(i).getUri()
-                    if uri is not None:
-                        uris.append(uri)
-            else:
-                uri = data.getData()
-                if uri is not None:
-                    uris.append(uri)
+        def change_folder(*_):
+            pop.dismiss()
+            self._launch_android_tree_picker()
 
-            if not uris:
-                self._show_message("附件选择", "没有读取到任何TXT附件。")
-                return
-            self._process_android_selected_uris(uris)
+        choose_btn.bind(on_release=choose_files)
+        change_btn.bind(on_release=change_folder)
+        cancel_btn.bind(on_release=lambda *_: pop.dismiss())
+        pop.open()
 
-        except Exception as e:
-            self._show_message("附件读取失败", str(e))
-
-    def _process_android_selected_uris(self, uris):
-        """处理系统文件选择器返回的 content:// 附件。"""
-        target = self._picker_target
-        imported = []
-        errors = []
-        skipped = 0
-
-        # A/B/单附件：只使用第一个能正常读取的TXT。
+    def _import_android_tree_uris(self, uris, target):
+        """复用原有附件角色/多选规则，把选中的SAF文件复制到App私有目录。"""
+        imported, errors, skipped = [], [], 0
         if target in {"A", "B", "single"}:
             for i, uri in enumerate(uris, start=1):
                 try:
                     path = self._copy_android_uri_to_local(uri, i)
                     imported = [path]
                     break
-                except Exception as e:
-                    errors.append(f"第{i}个附件：{e}")
-
+                except Exception as exc:
+                    errors.append(f"第{i}个附件：{exc}")
             if imported:
                 path = imported[0]
                 if target == "A":
@@ -2540,71 +2588,209 @@ class NumberAnalysisRoot(BoxLayout):
                 else:
                     self.file_single = path
                     role_name = "当前"
-
                 self._sync_loaded_files()
                 self._refresh_loaded_files_label()
                 nums = self.read_file(path)
-                self._show_message(
-                    "附件已读取",
-                    f"{role_name}附件：{os.path.basename(path)}\n"
-                    f"识别到 {len(nums)} 注。"
-                )
+                self._show_message("附件已读取", f"{role_name}附件：{os.path.basename(path)}\n识别到 {len(nums)} 注。")
             else:
-                self._show_message(
-                    "附件读取失败",
-                    "没有任何附件能够读取。\n" + "\n".join(errors)
-                )
+                self._show_message("附件读取失败", "没有任何附件能够读取。\n" + "\n".join(errors))
             return
 
-        # B/C/D 或合并去重：允许一次或多次追加，并过滤重复 URI。
         for i, uri in enumerate(uris, start=1):
             uri_key = str(uri)
             if uri_key in self._append_uri_keys:
                 skipped += 1
                 continue
             try:
-                path = self._copy_android_uri_to_local(
-                    uri,
-                    len(self.file_others) + len(imported) + 1
-                )
+                path = self._copy_android_uri_to_local(uri, len(self.file_others) + len(imported) + 1)
                 imported.append((uri_key, path))
-            except Exception as e:
-                errors.append(f"第{i}个附件：{e}")
-
+            except Exception as exc:
+                errors.append(f"第{i}个附件：{exc}")
         for uri_key, path in imported:
             self.file_others.append(path)
             self._append_uri_keys.add(uri_key)
-
         self._sync_loaded_files()
         self._refresh_loaded_files_label()
-
-        details = [
-            f"{os.path.basename(path)}：{len(self.read_file(path))}注"
-            for _uri_key, path in imported
-        ]
-
+        details = [f"{os.path.basename(path)}：{len(self.read_file(path))}注" for _key, path in imported]
         if target == "others":
-            roles = []
-            for idx, path in enumerate(self.file_others, start=1):
-                role = chr(65 + idx)  # 1->B, 2->C, 3->D
-                roles.append(f"{role}={os.path.basename(path)}")
-            msg = "当前角色：\n"
-            msg += (
-                f"A={os.path.basename(self.file_A)}\n"
-                if self.file_A else "A=未选择\n"
-            )
-            msg += "\n".join(roles) if roles else "B/C/D尚未选择"
+            roles = [f"{chr(65 + idx)}={os.path.basename(path)}" for idx, path in enumerate(self.file_others, start=1)]
+            msg = "当前角色：\n" + (f"A={os.path.basename(self.file_A)}\n" if self.file_A else "A=未选择\n") + ("\n".join(roles) if roles else "B/C/D尚未选择")
         else:
             msg = f"当前已添加 {len(self.file_others)} 个附件。"
-
         if details:
             msg += "\n\n本次新增：\n" + "\n".join(details)
         if skipped:
             msg += f"\n\n已忽略重复附件 {skipped} 个。"
         if errors:
             msg += "\n\n未能读取：\n" + "\n".join(errors)
-
         self._show_message("附件已读取", msg)
+
+    @mainthread
+
+    @mainthread
+    def _on_android_activity_result(self, request_code, result_code, data):
+        if request_code == 9048:
+            try:
+                from jnius import autoclass
+                Activity = autoclass("android.app.Activity")
+                Intent = autoclass("android.content.Intent")
+                PythonActivity = autoclass("org.kivy.android.PythonActivity")
+                if result_code != Activity.RESULT_OK or data is None:
+                    self._show_message(
+                        "尚未授权附件目录",
+                        "请在系统文件选择器中打开 Download/下载 文件夹，再选择实际存放TXT附件的子文件夹并确认。\n"
+                        "Android 11及以上版本可能不允许直接授权整个Download根目录。"
+                    )
+                    return
+                tree_uri = data.getData()
+                if tree_uri is None:
+                    self._show_message("目录授权失败", "没有读取到文件夹地址，请重新选择 Download/下载 文件夹。")
+                    return
+                flags = int(data.getFlags())
+                take_flags = flags & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                if not (take_flags & Intent.FLAG_GRANT_READ_URI_PERMISSION):
+                    take_flags |= Intent.FLAG_GRANT_READ_URI_PERMISSION
+                PythonActivity.mActivity.getContentResolver().takePersistableUriPermission(tree_uri, take_flags)
+                self._android_tree_uri = tree_uri
+                with open(self._android_tree_uri_file(), "w", encoding="utf-8") as f:
+                    f.write(str(tree_uri))
+                self._show_android_tree_file_list(tree_uri)
+            except Exception as exc:
+                self._show_message("目录授权失败", f"无法保存文件夹访问权限：{exc}")
+            return
+
+        if request_code != 9047:
+            return
+
+        try:
+            from jnius import autoclass
+
+            Activity = autoclass("android.app.Activity")
+            if result_code != Activity.RESULT_OK or data is None:
+                return
+
+            uris = []
+            clip = data.getClipData()
+
+            if clip is not None:
+                for i in range(clip.getItemCount()):
+                    uri = clip.getItemAt(i).getUri()
+                    if uri is not None:
+                        uris.append(uri)
+            else:
+                uri = data.getData()
+                if uri is not None:
+                    uris.append(uri)
+
+            if not uris:
+                self._show_message(
+                    "附件选择",
+                    "没有读取到任何TXT附件。"
+                )
+                return
+
+            target = self._picker_target
+            imported = []
+            errors = []
+            skipped = 0
+
+            # A/B/单附件：只使用第一个能正常读取的TXT
+            if target in {"A", "B", "single"}:
+                for i, uri in enumerate(uris, start=1):
+                    try:
+                        path = self._copy_android_uri_to_local(uri, i)
+                        imported = [path]
+                        break
+                    except Exception as e:
+                        errors.append(f"第{i}个附件：{e}")
+
+                if imported:
+                    path = imported[0]
+                    if target == "A":
+                        self.file_A = path
+                        role_name = "A"
+                    elif target == "B":
+                        self.file_B = path
+                        role_name = "B"
+                    else:
+                        self.file_single = path
+                        role_name = "当前"
+
+                    self._sync_loaded_files()
+                    self._refresh_loaded_files_label()
+
+                    nums = self.read_file(path)
+                    self._show_message(
+                        "附件已读取",
+                        f"{role_name}附件：{os.path.basename(path)}\n"
+                        f"识别到 {len(nums)} 注。"
+                    )
+                else:
+                    self._show_message(
+                        "附件读取失败",
+                        "没有任何附件能够读取。\n"
+                        + "\n".join(errors)
+                    )
+                return
+
+            # B/C/D 或合并去重：允许一次或多次追加。
+            for i, uri in enumerate(uris, start=1):
+                uri_key = str(uri)
+
+                if uri_key in self._append_uri_keys:
+                    skipped += 1
+                    continue
+
+                try:
+                    path = self._copy_android_uri_to_local(
+                        uri,
+                        len(self.file_others) + len(imported) + 1
+                    )
+                    imported.append((uri_key, path))
+                except Exception as e:
+                    errors.append(f"第{i}个附件：{e}")
+
+            for uri_key, path in imported:
+                self.file_others.append(path)
+                self._append_uri_keys.add(uri_key)
+
+            self._sync_loaded_files()
+            self._refresh_loaded_files_label()
+
+            details = []
+            for _uri_key, path in imported:
+                details.append(
+                    f"{os.path.basename(path)}："
+                    f"{len(self.read_file(path))}注"
+                )
+
+            msg = ""
+            if target == "others":
+                roles = []
+                for idx, path in enumerate(self.file_others, start=1):
+                    role = chr(65 + idx)   # 1->B, 2->C, 3->D
+                    roles.append(f"{role}={os.path.basename(path)}")
+                msg = "当前角色：\n"
+                msg += (
+                    f"A={os.path.basename(self.file_A)}\n"
+                    if self.file_A else
+                    "A=未选择\n"
+                )
+                msg += "\n".join(roles) if roles else "B/C/D尚未选择"
+            else:
+                msg = f"当前已添加 {len(self.file_others)} 个附件。"
+
+            if details:
+                msg += "\n\n本次新增：\n" + "\n".join(details)
+            if skipped:
+                msg += f"\n\n已忽略重复附件 {skipped} 个。"
+            if errors:
+                msg += "\n\n未能读取：\n" + "\n".join(errors)
+
+            self._show_message("附件已读取", msg)
+
+        except Exception as e:
+            self._show_message("附件读取失败", str(e))
 
     def _android_uri_display_name(self, resolver, uri, fallback):
         try:
@@ -2832,6 +3018,12 @@ class NumberAnalysisRoot(BoxLayout):
     def show_result(self, name):
         values = self.current_exports.get(name)
         if values is None:
+            return
+
+        # 三位组合四规则功能保存的是一份完整报告，不应把报告标题/注数当成号码重新计数。
+        if self.mode.text == "三位组合五条件分析" and name == "三位组合五条件分析_完整报告":
+            self.result.text = values
+            Clock.schedule_once(self._scroll_result_top, 0)
             return
 
         if isinstance(values, str):
@@ -3835,6 +4027,68 @@ class NumberAnalysisRoot(BoxLayout):
         self.set_exports(**{
             f"组选拆直选_合并去重_{len(merged)}注": merged,
         })
+
+
+    def do_19(self):
+        """一次性按现有“口径1取号”规则分析指定三位组合的5种取位条件。"""
+        mother = (self.input1.text or "").strip()
+        if not re.fullmatch(r"[0-9]{3}", mother):
+            self.result.text = "请输入一个完整的3位组合，例如：525。"
+            return
+
+        # 这5条对应原“口径1取号”中分别需要手动输入的条件。
+        # 统一走现有解析器和正常取号算法，确保新功能与旧功能口径一致。
+        rules = [
+            f"{mother}百十",
+            f"{mother}百个",
+            f"{mother}十个",
+            f"{mother}大小十个奇偶百十",
+            f"{mother}大小百十奇偶十个",
+        ]
+        out = [
+            f"输入三位组合：{mother}",
+            "分析范围：000-999（共1000注）",
+            "规则：沿用‘口径1取号’正常取号算法；5种规则一次完成、分别统计，不互相取交集。",
+            "分类结果：二同、三同、三不同。",
+            "",
+        ]
+        for line in rules:
+            parsed, error = parse_koujing1(line)
+            if error or parsed is None:
+                out.append(f"【{line}】规则解析失败：{error or '未知格式'}")
+                continue
+
+            result = run_koujing1_normal(
+                parsed["mother"], parsed["size_pos"], parsed["parity_pos"]
+            )
+            full = result["full"]
+            two = [n for n in full if repeat_type(n) == "二同"]
+            three = [n for n in full if repeat_type(n) == "三同"]
+            different = [n for n in full if repeat_type(n) == "三不同"]
+
+            out.extend([
+                f"【{line}】",
+                f"全量出号：{len(full)} 注",
+                f"二同：{len(two)} 注",
+                f"三同：{len(three)} 注",
+                f"三不同：{len(different)} 注",
+                f"分类闭环：{len(two)} + {len(three)} + {len(different)} = {len(full)} √",
+                section_text("二同", two),
+                section_text("三同", three),
+                section_text("三不同", different),
+                "",
+            ])
+
+        # 5条规则和3种类别作为一份完整报告显示、复制或保存，避免需要逐项切换。
+        report = "\n".join(out)
+        report_name = "三位组合五条件分析_完整报告"
+        self.current_exports = {report_name: report}
+        self.current_view_name = report_name
+        self.summary.text = "\n".join(out[:4])
+        self.result_selector.values = [report_name]
+        self.result_selector.text = report_name
+        self.result.text = report
+
 
 
 class NumberAnalysisApp(App):
