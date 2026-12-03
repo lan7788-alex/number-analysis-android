@@ -1702,23 +1702,30 @@ class NumberAnalysisRoot(BoxLayout):
             self._native_dialog_refs = None
 
         def paste_native():
-            """优先直接读取 Android 系统剪贴板，避免 Kivy Clipboard 在部分三星设备上取空。"""
+            """读取系统剪贴板，并直接写回主界面，避免原生输入框二次确认丢失内容。"""
             try:
                 clip_text = ""
                 try:
-                    ClipboardManager = autoclass("android.content.ClipboardManager")
                     clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE)
                     if clipboard is not None and clipboard.hasPrimaryClip():
                         primary = clipboard.getPrimaryClip()
                         if primary is not None and primary.getItemCount() > 0:
                             item = primary.getItemAt(0)
-                            coerced = item.coerceToText(activity)
-                            if coerced is not None:
-                                clip_text = str(coerced.toString())
+                            # 不同剪贴板来源可能只提供纯文本，也可能需要 coerceToText。
+                            try:
+                                raw_text = item.getText()
+                                if raw_text is not None:
+                                    clip_text = str(raw_text.toString())
+                            except Exception:
+                                pass
+                            if not clip_text.strip():
+                                coerced = item.coerceToText(activity)
+                                if coerced is not None:
+                                    clip_text = str(coerced.toString())
                 except Exception:
                     clip_text = ""
 
-                # 兼容非标准剪贴板提供器；Android 原生接口取不到时再回退 Kivy。
+                # Android 原生接口没有取到文字时，再回退 Kivy 剪贴板。
                 if not clip_text.strip():
                     try:
                         clip_text = str(Clipboard.paste() or "")
@@ -1727,14 +1734,20 @@ class NumberAnalysisRoot(BoxLayout):
 
                 clip_text = clip_text.replace("\r\n", "\n").replace("\r", "\n")
                 clip_text = clip_text.translate(str.maketrans("０１２３４５６７８９", "0123456789"))
-                if not clip_text.strip():
+                clip_text = clip_text.strip()
+                if not clip_text:
                     self._show_message("剪贴板为空", "没有读取到剪贴板文字。请先复制三位组选号码，再点击导入。")
                     return
 
-                existing = str(editor.getText().toString())
-                value = (existing.rstrip() + "\n" + clip_text.strip()).strip() if existing.strip() else clip_text.strip()
-                editor.setText(JavaString(value))
-                editor.setSelection(editor.length())
+                # 直接提交到 Kivy 主界面输入框；导入成功后关闭窗口，随后可直接点“分析”。
+                Clock.schedule_once(
+                    lambda _dt, i=index, v=clip_text: self._apply_native_input_value(i, v),
+                    0
+                )
+                try:
+                    dialog.dismiss()
+                except Exception:
+                    pass
             except Exception as exc:
                 self._show_message("导入失败", f"读取剪贴板失败：{exc}")
 
@@ -4030,14 +4043,12 @@ class NumberAnalysisRoot(BoxLayout):
 
 
     def do_19(self):
-        """一次性按现有“口径1取号”规则分析指定三位组合的5种取位条件。"""
+        """一次输入三位组合，按口径1规则分别生成5份独立全量TXT结果。"""
         mother = (self.input1.text or "").strip()
         if not re.fullmatch(r"[0-9]{3}", mother):
             self.result.text = "请输入一个完整的3位组合，例如：525。"
             return
 
-        # 这5条对应原“口径1取号”中分别需要手动输入的条件。
-        # 统一走现有解析器和正常取号算法，确保新功能与旧功能口径一致。
         rules = [
             f"{mother}百十",
             f"{mother}百个",
@@ -4045,49 +4056,32 @@ class NumberAnalysisRoot(BoxLayout):
             f"{mother}大小十个奇偶百十",
             f"{mother}大小百十奇偶十个",
         ]
-        out = [
+        exports = {}
+        summary_lines = [
             f"输入三位组合：{mother}",
-            "分析范围：000-999（共1000注）",
-            "规则：沿用‘口径1取号’正常取号算法；5种规则一次完成、分别统计，不互相取交集。",
-            "分类结果：二同、三同、三不同。",
+            "已按口径1正常取号规则分别完成以下5项；每项单独保存为TXT。",
+            "TXT内容：仅三位数字组合，升序排列，每行10注；不拆分二同、三同、三不同。",
             "",
         ]
-        for line in rules:
-            parsed, error = parse_koujing1(line)
+
+        for rule in rules:
+            parsed, error = parse_koujing1(rule)
             if error or parsed is None:
-                out.append(f"【{line}】规则解析失败：{error or '未知格式'}")
-                continue
+                self.result.text = f"规则解析失败：{rule}；{error or '未知格式'}"
+                return
 
             result = run_koujing1_normal(
                 parsed["mother"], parsed["size_pos"], parsed["parity_pos"]
             )
-            full = result["full"]
-            two = [n for n in full if repeat_type(n) == "二同"]
-            three = [n for n in full if repeat_type(n) == "三同"]
-            different = [n for n in full if repeat_type(n) == "三不同"]
+            full = sorted(set(result["full"]))
+            # 文件名区分五个独立操作；文件内容只由纯三位组合组成。
+            short_rule = rule[len(mother):]
+            filename = f"{mother}_{short_rule}_全量{len(full)}注"
+            exports[filename] = full
+            summary_lines.append(f"{rule}：全量 {len(full)} 注")
 
-            out.extend([
-                f"【{line}】",
-                f"全量出号：{len(full)} 注",
-                f"二同：{len(two)} 注",
-                f"三同：{len(three)} 注",
-                f"三不同：{len(different)} 注",
-                f"分类闭环：{len(two)} + {len(three)} + {len(different)} = {len(full)} √",
-                section_text("二同", two),
-                section_text("三同", three),
-                section_text("三不同", different),
-                "",
-            ])
-
-        # 5条规则和3种类别作为一份完整报告显示、复制或保存，避免需要逐项切换。
-        report = "\n".join(out)
-        report_name = "三位组合五条件分析_完整报告"
-        self.current_exports = {report_name: report}
-        self.current_view_name = report_name
-        self.summary.text = "\n".join(out[:4])
-        self.result_selector.values = [report_name]
-        self.result_selector.text = report_name
-        self.result.text = report
+        self.result.text = "\n".join(summary_lines)
+        self.set_exports(**exports)
 
 
 
