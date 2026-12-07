@@ -153,6 +153,7 @@ MODES = [
     "百个/百十/十个频次统计",
     "组选拆成直选",
     "三位组合五条件分析",
+    "口径1单项形态取号",
 ]
 
 
@@ -229,13 +230,18 @@ def repeat_type(num):
 
 
 def allowed_shapes(mother_shape, position_name, all_shapes):
+    # 未选择该维度时不对该维度施加筛选。
+    if not position_name:
+        return list(all_shapes)
     # 保留原逻辑，供已经核对无误的其他功能继续使用。
     pos = POSITION_MAP[position_name]
     return [s for s in all_shapes if not all(s[p] == mother_shape[p] for p in pos)]
 
 
 def allowed_shapes_normal(mother_shape, position_name, all_shapes):
-    """口径1正常取号：保留母号自身形态，排除指定两位均为相反属性的2个形态。"""
+    """口径1正常取号：未选维度时全放行；已选时排除指定两位均为相反属性的形态。"""
+    if not position_name:
+        return list(all_shapes)
     pos = POSITION_MAP[position_name]
     opposite = {"大": "小", "小": "大", "奇": "偶", "偶": "奇"}
     target = {p: opposite[mother_shape[p]] for p in pos}
@@ -250,22 +256,38 @@ def normalize_rule_text(text):
 
 
 def parse_koujing1(text):
+    """解析口径1条件。大小、奇偶可独立选择，也可选择不同取位。"""
     text = normalize_rule_text(text)
     m = re.match(r"^(\d{3})(.*)$", text)
     if not m:
         return None, "格式无法识别"
     mother, rule = m.group(1), m.group(2)
+
+    # 兼容旧格式：818百个 表示大小百个 + 奇偶百个。
     if rule in POSITION_MAP:
         return {"mother": mother, "size_pos": rule, "parity_pos": rule, "display_rule": rule}, None
-    m2 = re.fullmatch(r"大小(百十|百个|十个)奇偶(百十|百个|十个)", rule)
-    if m2:
+
+    # 新格式允许只选大小、只选奇偶，或两者各选一个位置。
+    # 大小/奇偶字段顺序不限，例如：大小百个奇偶十个。
+    size_match = re.search(r"大小(百十|百个|十个)", rule)
+    parity_match = re.search(r"奇偶(百十|百个|十个)", rule)
+    residue = re.sub(r"大小(百十|百个|十个)|奇偶(百十|百个|十个)", "", rule)
+    if not residue and (size_match or parity_match):
+        size_pos = size_match.group(1) if size_match else None
+        parity_pos = parity_match.group(1) if parity_match else None
+        # 同位置双条件继续压缩成旧格式，确保旧数据兼容。
+        if size_pos and parity_pos and size_pos == parity_pos:
+            display_rule = size_pos
+        else:
+            display_rule = (f"大小{size_pos}" if size_pos else "") + (f"奇偶{parity_pos}" if parity_pos else "")
         return {
             "mother": mother,
-            "size_pos": m2.group(1),
-            "parity_pos": m2.group(2),
-            "display_rule": f"大小{m2.group(1)} + 奇偶{m2.group(2)}",
+            "size_pos": size_pos,
+            "parity_pos": parity_pos,
+            "display_rule": display_rule,
         }, None
-    return None, "取位无法识别，例如：818十个 或 888大小百十奇偶十个"
+
+    return None, "取位无法识别，例如：818大小百个、818奇偶十个 或 818大小百个奇偶十个"
 
 
 def run_koujing1(mother, size_pos, parity_pos):
@@ -763,6 +785,7 @@ class NumberAnalysisRoot(BoxLayout):
             "百个/百十/十个频次统计": ["三位母号"],
             "组选拆成直选": ["三位组选号码"],
             "三位组合五条件分析": ["三位组合"],
+            "口径1单项形态取号": ["单项形态条件"],
         }
         vals = titles.get(mode, [])
         vals = vals + [f"输入{i+1}" for i in range(len(vals), 3)]
@@ -842,6 +865,10 @@ class NumberAnalysisRoot(BoxLayout):
 
         if mode == "口径1取号" and index == 0:
             self._open_rule_button_editor(index, allow_multiple=True)
+            return
+
+        if mode == "口径1单项形态取号" and index == 0:
+            self._open_single_shape_koujing_editor(index)
             return
 
         if mode == "形态取号" and index == 0:
@@ -994,7 +1021,7 @@ class NumberAnalysisRoot(BoxLayout):
             b = Button(text=pos, font_size="15sp")
             size_buttons[pos] = b
             def choose_size(_btn, p=pos):
-                state["size_pos"] = p
+                state["size_pos"] = None if state["size_pos"] == p else p
                 refresh()
             b.bind(on_press=choose_size)
             size_grid.add_widget(b)
@@ -1007,22 +1034,23 @@ class NumberAnalysisRoot(BoxLayout):
             b = Button(text=pos, font_size="15sp")
             parity_buttons[pos] = b
             def choose_parity(_btn, p=pos):
-                state["parity_pos"] = p
+                state["parity_pos"] = None if state["parity_pos"] == p else p
                 refresh()
             b.bind(on_press=choose_parity)
             parity_grid.add_widget(b)
         body.add_widget(parity_grid)
 
         def build_current():
-            if len(state["mother"]) != 3 or not state["size_pos"] or not state["parity_pos"]:
+            if len(state["mother"]) != 3 or (not state["size_pos"] and not state["parity_pos"]):
                 return None
-            if state["size_pos"] == state["parity_pos"]:
+            if state["size_pos"] and state["parity_pos"] and state["size_pos"] == state["parity_pos"]:
                 return state["mother"] + state["size_pos"]
-            return (
-                state["mother"]
-                + "大小" + state["size_pos"]
-                + "奇偶" + state["parity_pos"]
-            )
+            rule = ""
+            if state["size_pos"]:
+                rule += "大小" + state["size_pos"]
+            if state["parity_pos"]:
+                rule += "奇偶" + state["parity_pos"]
+            return state["mother"] + rule
 
         def refresh():
             cur = build_current()
@@ -1045,7 +1073,7 @@ class NumberAnalysisRoot(BoxLayout):
             def add_line(*_):
                 cur = build_current()
                 if not cur:
-                    self._show_message("条件未完成", "请先输入3位母号，并选择大小取位和奇偶取位。")
+                    self._show_message("条件未完成", "请先输入3位母号，并至少选择大小或奇偶其中一项取位。")
                     return
                 state["lines"].append(cur)
                 state["mother"] = ""
@@ -1078,7 +1106,7 @@ class NumberAnalysisRoot(BoxLayout):
             def commit(*_):
                 cur = build_current()
                 if not cur:
-                    self._show_message("条件未完成", "请先输入3位母号，并选择大小取位和奇偶取位。")
+                    self._show_message("条件未完成", "请先输入3位母号，并至少选择大小或奇偶其中一项取位。")
                     return
                 target.text = cur
                 self._update_input_buttons()
@@ -1089,6 +1117,117 @@ class NumberAnalysisRoot(BoxLayout):
             ("取消", lambda *_: popup.dismiss()),
         ], cols=2, height=56)
 
+        refresh()
+        popup.open()
+
+    def _open_single_shape_koujing_editor(self, index):
+        """口径1六种单项形态：三个位置对 × 大小/奇偶，各项独立选择。"""
+        target = self._input_widgets[index]
+        popup, body = self._popup_shell("口径1单项形态取号")
+
+        options = [
+            ("百十大小", "大小", "百十"),
+            ("百十奇偶", "奇偶", "百十"),
+            ("百个大小", "大小", "百个"),
+            ("百个奇偶", "奇偶", "百个"),
+            ("十个大小", "大小", "十个"),
+            ("十个奇偶", "奇偶", "十个"),
+        ]
+        option_by_label = {label: (kind, pos) for label, kind, pos in options}
+
+        existing_lines = [x.strip() for x in (target.text or "").splitlines() if x.strip()]
+        mother = ""
+        selected = set()
+        for line in existing_lines:
+            parsed, error = parse_koujing1(line)
+            if error or not parsed:
+                continue
+            if not mother:
+                mother = parsed["mother"]
+            if parsed["mother"] != mother:
+                continue
+            if parsed["size_pos"]:
+                selected.add("".join((parsed["size_pos"], "大小")))
+            if parsed["parity_pos"]:
+                selected.add("".join((parsed["parity_pos"], "奇偶")))
+
+        # Convert loaded keys to the six visible option labels.
+        selected_labels = set()
+        for label, kind, pos in options:
+            if (pos + kind) in selected:
+                selected_labels.add(label)
+
+        state = {"mother": mother, "selected": selected_labels}
+        preview = self._add_label(body, "", height=82, font_size="15sp")
+        self._add_label(body, "① 输入三位母号", height=36)
+
+        digit_specs = []
+        for digit in "1234567890":
+            def make_digit_callback(d):
+                def click(*_):
+                    if len(state["mother"]) < 3:
+                        state["mother"] += d
+                        refresh()
+                return click
+            digit_specs.append((digit, make_digit_callback(digit)))
+        self._add_button_grid(body, digit_specs, cols=5, height=48)
+
+        self._add_button_grid(body, [
+            ("退一位", lambda *_: (state.__setitem__("mother", state["mother"][:-1]), refresh())),
+            ("清空母号", lambda *_: (state.__setitem__("mother", ""), refresh())),
+        ], cols=2, height=46)
+
+        self._add_label(body, "② 选择独立形态（可多选；每项单独出结果）", height=42)
+        option_buttons = {}
+        grid = GridLayout(cols=2, spacing=dp(5), size_hint_y=None, height=dp(52) * 3 + dp(10))
+        for label, _kind, _pos in options:
+            b = Button(text=label, font_size="15sp")
+            option_buttons[label] = b
+
+            def toggle(_btn, item=label):
+                if item in state["selected"]:
+                    state["selected"].remove(item)
+                else:
+                    state["selected"].add(item)
+                refresh()
+
+            b.bind(on_release=toggle)
+            grid.add_widget(b)
+        body.add_widget(grid)
+
+        def refresh():
+            for label, button in option_buttons.items():
+                button.text = ("✓ " if label in state["selected"] else "") + label
+            chosen = [label for label, _kind, _pos in options if label in state["selected"]]
+            preview.text = (
+                f"母号：{state['mother'] or '未完成'}\n"
+                + "已选：" + ("、".join(chosen) if chosen else "未选择")
+            )
+
+        self._add_button_grid(body, [
+            ("全选六项", lambda *_: (state["selected"].update(option_by_label), refresh())),
+            ("清空选择", lambda *_: (state["selected"].clear(), refresh())),
+        ], cols=2, height=46)
+
+        def commit(*_):
+            if not re.fullmatch(r"[0-9]{3}", state["mother"]):
+                self._show_message("母号未完成", "请先输入完整的三位母号。")
+                return
+            chosen = [item for item in options if item[0] in state["selected"]]
+            if not chosen:
+                self._show_message("未选择形态", "请至少选择六项中的一项。")
+                return
+            lines = []
+            for _label, kind, pos in chosen:
+                lines.append(f"{state['mother']}{kind}{pos}")
+            target.text = "\n".join(lines)
+            self._update_input_buttons()
+            popup.dismiss()
+
+        self._add_button_grid(body, [
+            ("确定", commit),
+            ("取消", lambda *_: popup.dismiss()),
+        ], cols=2, height=54)
         refresh()
         popup.open()
 
@@ -2057,6 +2196,11 @@ class NumberAnalysisRoot(BoxLayout):
                 "输入一个3位组合，例如：525；自动生成5种指定取位规则的组合",
                 "", ""
             ),
+            "口径1单项形态取号": (
+                1, False,
+                "输入三位母号，并单独选择百十/百个/十个的大小或奇偶；每项独立出结果",
+                "", ""
+            ),
         }
 
         input_count, need_file, h1, h2, h3 = config[mode]
@@ -2082,6 +2226,8 @@ class NumberAnalysisRoot(BoxLayout):
             extra = " 可手动输入，也可点击输入窗口中的‘从剪贴板导入’粘贴多组三位组选号码（空格、换行均可），还可选择TXT附件；输入与附件合并后去重，再展开所有不同直选排列。"
         elif mode == "三位组合五条件分析":
             extra = " 输入一个三位组合，一次自动分析百十、百个、十个、大小十个奇偶百十、大小百十奇偶十个5种规则；沿用‘口径1取号’规则，集中显示二同、三同、三不同组合。"
+        elif mode == "口径1单项形态取号":
+            extra = " 输入一个三位母号，六种单项独立选择：百十大小、百十奇偶、百个大小、百个奇偶、十个大小、十个奇偶；可只选一项或多项，每项分别生成全量结果。"
         elif input_count:
             extra = " 点击下面的大输入按钮设置条件。"
 
@@ -3308,8 +3454,8 @@ class NumberAnalysisRoot(BoxLayout):
                 f"【{line}】",
                 f"母号大小：{r['mother_size']}",
                 f"母号奇偶：{r['mother_parity']}",
-                "大小正常入选6形态：" + "、".join(r["allowed_size"]),
-                "奇偶正常入选6形态：" + "、".join(r["allowed_parity"]),
+                f"大小正常入选{len(r['allowed_size'])}形态：" + "、".join(r["allowed_size"]),
+                f"奇偶正常入选{len(r['allowed_parity'])}形态：" + "、".join(r["allowed_parity"]),
                 f"全量正常出号：{len(r['full'])} 注",
                 f"未入选组合：{len(not_selected)} 注",
                 f"二同+三同：{len(r['same23'])} 注",
@@ -4081,6 +4227,69 @@ class NumberAnalysisRoot(BoxLayout):
             summary_lines.append(f"{rule}：全量 {len(full)} 注")
 
         self.result.text = "\n".join(summary_lines)
+        self.set_exports(**exports)
+
+
+    def do_20(self):
+        """六种单项形态分别按口径1正常规则取号，不混合大小和奇偶。"""
+        lines = [line.strip() for line in (self.input1.text or "").splitlines() if line.strip()]
+        if not lines:
+            self.result.text = "请先输入三位母号并选择至少一个单项形态。"
+            return
+
+        exports = {}
+        output = [
+            "口径1单项大小/奇偶形态取号",
+            "每个选项独立计算；未选择的另一种形态不参与筛选。",
+            "全量组合按升序排列。",
+            "",
+        ]
+        seen_rules = set()
+
+        for line in lines:
+            parsed, error = parse_koujing1(line)
+            if error or not parsed:
+                output.append(f"{line}：条件无法识别（{error or '未知格式'}）")
+                continue
+
+            # 该功能只允许恰好一个维度：大小或奇偶二选一。
+            has_size = bool(parsed["size_pos"])
+            has_parity = bool(parsed["parity_pos"])
+            if has_size == has_parity:
+                output.append(f"{line}：必须且只能选择大小或奇偶其中一项。")
+                continue
+
+            canonical = (parsed["mother"], "大小" if has_size else "奇偶", parsed["size_pos"] if has_size else parsed["parity_pos"])
+            if canonical in seen_rules:
+                continue
+            seen_rules.add(canonical)
+
+            result = run_koujing1_normal(
+                parsed["mother"],
+                parsed["size_pos"] if has_size else None,
+                parsed["parity_pos"] if has_parity else None,
+            )
+            full = sorted(set(result["full"]))
+            same23 = sorted(set(result["same23"]))
+            different = sorted(set(result["different"]))
+            if len(same23) + len(different) != len(full):
+                self.result.text = f"{line}：结果闭环检查失败，已停止输出。"
+                return
+
+            kind = "大小" if has_size else "奇偶"
+            pos = parsed["size_pos"] if has_size else parsed["parity_pos"]
+            label = f"{parsed['mother']}{pos}{kind}"
+            filename = f"{label}_全量{len(full)}注"
+            exports[filename] = full
+            output.append(f"【{label}】全量 {len(full)} 注；二同/三同 {len(same23)} 注；三不同 {len(different)} 注；闭环 {len(same23)}+{len(different)}={len(full)} √")
+
+        if not exports:
+            self.result.text = "\n".join(output + ["", "没有可用的单项形态条件，请检查输入。"])
+            return
+
+        output.append("")
+        output.append("在下方结果列表中选择某一项，可单独查看或保存对应组合。")
+        self.result.text = "\n".join(output)
         self.set_exports(**exports)
 
 
